@@ -2610,9 +2610,15 @@ static Action? PrepareDvrOwner(ModuleDefinition module)
                 il.InsertBefore(first, ins);
             foreach (var ret in method.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
             {
+                // SetOwnerFresh(timer, PickOwner(ownerGuardado, DvrContext.Owner.Value)): si hay petición de un usuario
+                // (contexto no vacío) gana la petición; si no (refresco/disparo) se conserva el dueño guardado. Así, al
+                // reutilizar Emby un registro cancelado del mismo programa, el timer nuevo NO hereda el dueño anterior.
                 var restore = Ldarg(il, timerArg);
                 il.InsertBefore(ret, restore);
                 il.InsertBefore(ret, il.Create(OpCodes.Ldloc, ownerLoc));
+                il.InsertBefore(ret, il.Create(OpCodes.Ldsfld, ctx.Owner));
+                il.InsertBefore(ret, il.Create(OpCodes.Callvirt, al.Get));
+                il.InsertBefore(ret, il.Create(OpCodes.Call, code["PickOwner"]));
                 il.InsertBefore(ret, il.Create(OpCodes.Call, code["SetOwnerFresh"]));
                 foreach (var i in method.Body.Instructions)
                     if (i.Operand == ret && i != restore) i.Operand = restore;

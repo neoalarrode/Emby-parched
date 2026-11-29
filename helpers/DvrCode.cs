@@ -115,6 +115,15 @@ namespace EmbyNoShare
             }
         }
 
+        /// <summary>Elige el dueño: si hay petición de un usuario (context no vacío, p.ej. CreateTimer de una persona)
+        /// gana SIEMPRE; si no (refresco de guía, disparo de grabación: context nulo) se conserva el dueño guardado.
+        /// Evita que, al reutilizar Emby un registro de timer cancelado del mismo programa, el timer nuevo herede el
+        /// dueño del anterior en vez del usuario que lo pide ahora.</summary>
+        public static string PickOwner(string stored, string context)
+        {
+            return string.IsNullOrEmpty(context) ? stored : context;
+        }
+
         public static string GetOwnerId(object timer)
         {
             try
