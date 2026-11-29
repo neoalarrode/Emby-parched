@@ -542,7 +542,14 @@ namespace EmbyNoShare
                 if (user == null)
                     return;
                 string owner = GetUserId(user);                 // nombre crudo (como se guarda el dueño en el timer)
-                CancelUserTimers(userManager, owner);           // cancela sus timers/series antes de borrar (best-effort)
+                int cancelled = CancelUserTimers(userManager, owner);   // cancela sus timers/series antes de borrar
+                if (cancelled > 0)
+                {
+                    // Si había grabaciones en curso, dar un respiro a Emby para que cierre la grabación (escribe .nfo en
+                    // la carpeta) ANTES de borrarla, y no deje una excepción en el log por escribir en una carpeta ya
+                    // borrada. Solo se espera cuando de verdad se canceló algo (el caso normal/inocuo no espera).
+                    try { System.Threading.Thread.Sleep(2500); } catch (Exception) { }
+                }
                 string deleted = FolderName(owner);             // misma carpeta que al crear (coherente)
                 if (string.IsNullOrEmpty(deleted))
                     return;
@@ -579,33 +586,36 @@ namespace EmbyNoShare
         /// por reflexión falla, no cancela nada (comportamiento anterior) pero nunca rompe el borrado del usuario.
         /// Camino: UserManager -> IServerApplicationHost.Resolve&lt;ILiveTvManager&gt;() -> LiveTvManager._embyTvProvider
         /// (EmbyTV) -> GetTimers()/GetSeriesTimers() (internos, con dueño) -> ILiveTvManager.CancelTimer(id)/CancelSeriesTimer(id).</summary>
-        static void CancelUserTimers(object userManager, string owner)
+        static int CancelUserTimers(object userManager, string owner)
         {
             try
             {
                 if (userManager == null || string.IsNullOrEmpty(owner))
-                    return;
+                    return 0;
                 object appHost = FieldByTypeName(userManager, "IServerApplicationHost");
                 object ltm = ResolveService(appHost, "MediaBrowser.Controller.LiveTv.ILiveTvManager");
                 if (ltm == null)
-                    return;
+                    return 0;
                 object embyTv = FieldByTypeName(ltm, "EmbyTV");
                 if (embyTv == null)
-                    return;
-                CancelMatching(ltm, embyTv, "GetTimers", "CancelTimer", owner);
-                CancelMatching(ltm, embyTv, "GetSeriesTimers", "CancelSeriesTimer", owner);
+                    return 0;
+                int n = CancelMatching(ltm, embyTv, "GetTimers", "CancelTimer", owner);
+                n += CancelMatching(ltm, embyTv, "GetSeriesTimers", "CancelSeriesTimer", owner);
+                return n;
             }
             catch (Exception e)
             {
                 Trace("UserDeleted", "CancelUserTimers excepcion: " + e.Message);
+                return 0;
             }
         }
 
         /// <summary>Saca los timers de 'embyTv' con el getter indicado (GetTimers/GetSeriesTimers), recoge los Id de los
         /// que son de 'owner' y luego los cancela con el método indicado de 'ltm'. Recoge primero y cancela después
         /// (cancelar modifica la colección). Cada cancelación en su propio try.</summary>
-        static void CancelMatching(object ltm, object embyTv, string getter, string canceller, string owner)
+        static int CancelMatching(object ltm, object embyTv, string getter, string canceller, string owner)
         {
+            int done = 0;
             try
             {
                 MethodInfo g = embyTv.GetType().GetMethod(getter, Type.EmptyTypes);
@@ -620,17 +630,18 @@ namespace EmbyNoShare
                                 ids.Add(id);
                         }
                 if (ids.Count == 0)
-                    return;
+                    return 0;
                 MethodInfo c = null;
                 foreach (MethodInfo mi in ltm.GetType().GetMethods())
                     if (mi.Name == canceller && mi.GetParameters().Length == 1 && mi.GetParameters()[0].ParameterType.Name == "String")
                     { c = mi; break; }
                 if (c == null)
-                    return;
+                    return 0;
                 foreach (string id in ids)
                     try
                     {
                         c.Invoke(ltm, new object[] { id });
+                        done++;
                         Trace("UserDeleted", canceller + " " + id + " de " + owner);
                     }
                     catch (Exception)
@@ -640,6 +651,7 @@ namespace EmbyNoShare
             catch (Exception)
             {
             }
+            return done;
         }
 
         /// <summary>appHost.Resolve&lt;T&gt;() por reflexión, donde T es el tipo (interfaz) de nombre completo dado, buscado
