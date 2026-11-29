@@ -158,7 +158,12 @@ namespace EmbyNoShare
             try
             {
                 RememberRoot(root);   // apunta la raíz para que el motor de items aísle la navegación
-                string dir = Path.Combine(root, SafeName(owner));
+                string dir = SafeUnderRoot(root, SafeName(owner));
+                if (dir == null)
+                {
+                    Trace("UserBase", "nombre no seguro, uso la raiz comun");
+                    return root;   // nombre no seguro: cae a la raíz común, no inventa rutas raras
+                }
                 if (!Directory.Exists(dir))
                     Directory.CreateDirectory(dir);
                 return dir;
@@ -170,7 +175,8 @@ namespace EmbyNoShare
             }
         }
 
-        /// <summary>Nombre de carpeta válido a partir del nombre de usuario.</summary>
+        /// <summary>Nombre de carpeta válido a partir del nombre de usuario. Reemplaza por '_' los caracteres inválidos
+        /// y SIEMPRE los separadores '/' y '\' (aunque el SO no los marque inválidos), y colapsa «.»/«..» a «_».</summary>
         static string SafeName(string name)
         {
             if (string.IsNullOrEmpty(name))
@@ -179,13 +185,43 @@ namespace EmbyNoShare
             var sb = new System.Text.StringBuilder(name.Length);
             foreach (char c in name)
             {
-                bool ok = true;
-                for (int i = 0; i < bad.Length; i++)
-                    if (bad[i] == c) { ok = false; break; }
+                bool ok = c != '/' && c != '\\';
+                for (int i = 0; ok && i < bad.Length; i++)
+                    if (bad[i] == c) ok = false;
                 sb.Append(ok ? c : '_');
             }
             string s = sb.ToString().Trim().TrimEnd('.');
             return s.Length == 0 ? "_" : s;
+        }
+
+        /// <summary>Devuelve «&lt;root&gt;/&lt;name&gt;» SOLO si es seguro para crear/borrar: nombre no vacío ni «.»/«..», sin
+        /// separadores, y la ruta resuelta queda EXACTAMENTE un nivel dentro de root (su carpeta padre ES la raíz). Si
+        /// no, null y no se toca nada. Blindaje contra el borrado recursivo (un usuario «..» no puede salir de la raíz).</summary>
+        static string SafeUnderRoot(string root, string name)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(root) || string.IsNullOrEmpty(name))
+                    return null;
+                if (name == "." || name == ".." || name.IndexOf('/') >= 0 || name.IndexOf('\\') >= 0)
+                    return null;
+                if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                    return null;
+                string rootFull = Path.GetFullPath(root).TrimEnd('/', '\\');
+                string dir = Path.GetFullPath(Path.Combine(rootFull, name));
+                string parent = Path.GetDirectoryName(dir);
+                if (parent == null)
+                    return null;
+                if (!string.Equals(parent.TrimEnd('/', '\\'), rootFull, StringComparison.Ordinal))
+                    return null;   // no está exactamente un nivel bajo la raíz
+                if (string.Equals(dir.TrimEnd('/', '\\'), rootFull, StringComparison.Ordinal))
+                    return null;   // es la propia raíz
+                return dir;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
         }
 
         /// <summary>Si 'actor' (el usuario que pide la acción) no es el dueño del timer, lanza excepción. Si el timer
@@ -475,7 +511,12 @@ namespace EmbyNoShare
                 {
                     try
                     {
-                        string dir = Path.Combine(root, deleted);
+                        string dir = SafeUnderRoot(root, deleted);   // blindaje: solo un nivel dentro de la raíz
+                        if (dir == null)
+                        {
+                            Trace("UserDeleted", "nombre no seguro para " + root + ", NO borro");
+                            continue;
+                        }
                         if (Directory.Exists(dir))
                         {
                             Trace("UserDeleted", "borro " + dir);
