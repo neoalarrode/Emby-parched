@@ -146,7 +146,7 @@ var patches = new (string Assembly, string Marker, string Name, Func<ModuleDefin
     ("Emby.LiveTV", "DvrIsolation", "dvr-isolation", PrepareDvrIsolation),
     ("Emby.LiveTV", "DvrFolder", "dvr-folder", PrepareDvrFolder),
     ("Emby.LiveTV", "DvrRecordings", "dvr-recordings", PrepareDvrRecordings),
-    ("Emby.LiveTV", "DvrExclusions", "dvr-exclusions", PrepareDvrExclusions),
+    // ("Emby.LiveTV", "DvrExclusions", "dvr-exclusions", PrepareDvrExclusions),  // DESACTIVADO: ExcludedSubFolders con rutas no aisla y rompia /LiveTv/Recordings; pendiente del formato correcto
     ("Emby.Server.MediaEncoding", "LiveSubtitlesAll", "live-subtitles-all", PrepareLiveSubtitlesAll),
     ("Emby.MediaEncoding.Logic", "LiveSubtitlesAll", "live-subtitles-all", PrepareLiveSubtitlesAll),
     ("Emby.Server.MediaEncoding", "LiveSubtitlesJob", "live-subtitles-job", PrepareLiveSubtitlesJob),
