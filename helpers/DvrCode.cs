@@ -458,62 +458,35 @@ namespace EmbyNoShare
             }
         }
 
-        /// <summary>Al borrar un usuario: borra su carpeta de grabaciones y todo lo grabado, y quita esa carpeta de las
-        /// exclusiones de los demás. La carpeta se localiza en las ExcludedSubFolders de los otros usuarios (donde la
-        /// puso SyncExclusions como «&lt;raíz&gt;/&lt;usuario&gt;»): su último segmento es el nombre del usuario borrado.</summary>
-        public static void OnUserDeleted(object userManager, object user)
+        /// <summary>Al borrar un usuario: borra su carpeta de grabaciones «&lt;raíz&gt;/&lt;usuario&gt;» y todo lo grabado, en
+        /// cada raíz de grabación conocida (fichero de raíces que escribe el lado de TV en directo). Idempotente: si la
+        /// carpeta no existe, no hace nada. No hay exclusiones que limpiar (ese enfoque se descartó).</summary>
+        public static void OnUserDeleted(object user)
         {
             try
             {
-                if (userManager == null || user == null)
+                if (user == null)
                     return;
                 string deleted = SafeName(GetUserId(user));
                 if (string.IsNullOrEmpty(deleted) || deleted == "_")
                     return;
-                PropertyInfo usersProp = userManager.GetType().GetProperty("Users");
-                Array users = usersProp != null ? usersProp.GetValue(userManager) as Array : null;
-                if (users == null)
-                    return;
-                MethodInfo getPolicy = FindMethod(userManager, "GetUserPolicy", 1);
-                MethodInfo updatePolicy = FindMethod(userManager, "UpdateUserPolicy", 2);
-                if (getPolicy == null || updatePolicy == null)
-                    return;
-                var folders = new System.Collections.Generic.List<string>();
-                foreach (object u in users)
+                string[] roots = ReadRoots();
+                foreach (string root in roots)
                 {
-                    object policy = getPolicy.Invoke(userManager, new object[] { u });
-                    PropertyInfo exProp = policy != null ? policy.GetType().GetProperty("ExcludedSubFolders") : null;
-                    string[] ex = exProp != null ? exProp.GetValue(policy) as string[] : null;
-                    if (ex == null)
-                        continue;
-                    var keep = new System.Collections.Generic.List<string>();
-                    bool changed = false;
-                    foreach (string e in ex)
-                    {
-                        if (!string.IsNullOrEmpty(e) && string.Equals(LastSegment(e), deleted, StringComparison.Ordinal))
-                        {
-                            if (!folders.Contains(e))
-                                folders.Add(e);
-                            changed = true;          // esa exclusión apunta a la carpeta del borrado: se quita
-                        }
-                        else
-                            keep.Add(e);
-                    }
-                    if (changed)
-                    {
-                        exProp.SetValue(policy, keep.ToArray());
-                        updatePolicy.Invoke(userManager, new object[] { ReadLong(u, "InternalId"), policy });
-                    }
-                }
-                foreach (string f in folders)
                     try
                     {
-                        if (Directory.Exists(f))
-                            Directory.Delete(f, true);
+                        string dir = Path.Combine(root, deleted);
+                        if (Directory.Exists(dir))
+                        {
+                            Trace("UserDeleted", "borro " + dir);
+                            Directory.Delete(dir, true);
+                        }
                     }
-                    catch (Exception)
+                    catch (Exception e)
                     {
+                        Trace("UserDeleted", "no se pudo borrar en " + root + ": " + e.Message);
                     }
+                }
             }
             catch (Exception)
             {

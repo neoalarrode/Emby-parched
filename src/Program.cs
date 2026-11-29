@@ -149,6 +149,7 @@ var patches = new (string Assembly, string Marker, string Name, Func<ModuleDefin
     ("Emby.Server.Implementations", "DvrBrowse", "dvr-browse", PrepareDvrBrowse),
     ("Emby.Server.Implementations", "DvrLatest", "dvr-latest", PrepareDvrLatest),
     ("Emby.Server.Implementations", "DvrNextUp", "dvr-nextup", PrepareDvrNextUp),
+    ("Emby.Server.Implementations", "DvrUserDelete", "dvr-user-delete", PrepareDvrUserDelete),
     // ("Emby.LiveTV", "DvrExclusions", "dvr-exclusions", PrepareDvrExclusions),  // DESACTIVADO: ExcludedSubFolders con rutas no aisla y rompia /LiveTv/Recordings; pendiente del formato correcto
     ("Emby.Server.MediaEncoding", "LiveSubtitlesAll", "live-subtitles-all", PrepareLiveSubtitlesAll),
     ("Emby.MediaEncoding.Logic", "LiveSubtitlesAll", "live-subtitles-all", PrepareLiveSubtitlesAll),
@@ -3103,6 +3104,31 @@ static Action? PrepareDvrNextUp(ModuleDefinition module)
                     if (eh.TryEnd == ret) eh.TryEnd = u;
                 }
             }
+        }
+    };
+}
+
+// Grabaciones DVR por usuario: al BORRAR un usuario, borrar su carpeta de grabaciones y todo lo grabado. Se engancha en
+// UserManager.DeleteUser(User) (Emby.Server.Implementations; hay dos tipos con ese método, se parchean los dos: uno
+// delega en el otro, y OnUserDeleted es idempotente). Se inyecta al ENTRAR (el objeto User aún es válido para leer su
+// nombre): DvrCode.OnUserDeleted(user) borra «<raíz>/<usuario>» en cada raíz de grabación conocida.
+static Action? PrepareDvrUserDelete(ModuleDefinition module)
+{
+    var methods = module.GetTypes().SelectMany(t => t.Methods).Where(m => m.Name == "DeleteUser" && !m.IsStatic && m.HasBody
+        && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.Name == "User").ToList();
+    if (methods.Count == 0) throw new Exception("No se encuentra DeleteUser(User)");
+    Console.WriteLine($"[dvr-user-delete] {methods.Count} método(s) DeleteUser(User)");
+
+    return () =>
+    {
+        var code = EnsureDvrCode(module);
+        foreach (var method in methods)
+        {
+            var il = method.Body.GetILProcessor();
+            var first = method.Body.Instructions[0];
+            // DvrCode.OnUserDeleted(user);  (user = arg1)
+            il.InsertBefore(first, il.Create(OpCodes.Ldarg_1));
+            il.InsertBefore(first, il.Create(OpCodes.Call, code["OnUserDeleted"]));
         }
     };
 }
