@@ -146,6 +146,7 @@ var patches = new (string Assembly, string Marker, string Name, Func<ModuleDefin
     ("Emby.LiveTV", "DvrIsolation", "dvr-isolation", PrepareDvrIsolation),
     ("Emby.LiveTV", "DvrFolder", "dvr-folder", PrepareDvrFolder),
     ("Emby.LiveTV", "DvrRecordings", "dvr-recordings", PrepareDvrRecordings),
+    ("Emby.LiveTV", "DvrExclusions", "dvr-exclusions", PrepareDvrExclusions),
     ("Emby.Server.MediaEncoding", "LiveSubtitlesAll", "live-subtitles-all", PrepareLiveSubtitlesAll),
     ("Emby.MediaEncoding.Logic", "LiveSubtitlesAll", "live-subtitles-all", PrepareLiveSubtitlesAll),
     ("Emby.Server.MediaEncoding", "LiveSubtitlesJob", "live-subtitles-job", PrepareLiveSubtitlesJob),
@@ -2957,6 +2958,67 @@ static Action? PrepareDvrRecordings(ModuleDefinition module)
                 if (eh.TryEnd == ret) eh.TryEnd = q;
             }
         }
+    };
+}
+
+// Grabaciones DVR por usuario, fase B (biblioteca): aislamiento de la biblioteca de grabaciones navegándola como tal
+// (Inicio, buscador, Series, Últimos añadidos…) con «carpetas excluidas» nativas de Emby (UserPolicy.ExcludedSubFolders).
+// Al crear un timer (LiveTvService.Post(CreateTimer/CreateSeriesTimer)) se sincronizan las exclusiones de todos los
+// usuarios: cada usuario normal excluye la carpeta de grabaciones de los demás; el admin, ninguna. Automático: el
+// administrador no toca nada. Se hace en la capa API, que tiene UserManager, el usuario y el LiveTvManager.
+static Action? PrepareDvrExclusions(ModuleDefinition module)
+{
+    var service = module.GetType("Emby.LiveTV.Api.LiveTvService") ?? throw new Exception("No se encuentra LiveTvService");
+    var createTimerApi = DvrHandler(service, "CreateTimer");
+    var createSeriesApi = DvrHandler(service, "CreateSeriesTimer");
+    var getUserRef = GetUserForRequestRef(module, service);
+    var baseType = service.BaseType.Resolve() ?? throw new Exception("No se resuelve BaseApiService");
+    var getUserManager = baseType.Properties.SingleOrDefault(p => p.Name == "UserManager" && p.GetMethod != null)?.GetMethod
+        ?? throw new Exception("No se encuentra BaseApiService.UserManager");
+    var getRequest = baseType.Properties.SingleOrDefault(p => p.Name == "Request" && p.GetMethod != null)?.GetMethod
+        ?? throw new Exception("No se encuentra BaseApiService.Request");
+    var liveTvField = service.Fields.SingleOrDefault(f => f.FieldType.Name == "LiveTvManager" || f.FieldType.Name == "ILiveTvManager")
+        ?? throw new Exception("No se encuentra LiveTvService._liveTvManager");
+    var mgrType = liveTvField.FieldType.Resolve() ?? throw new Exception("No se resuelve LiveTvManager");
+    var getRecordingFolders = mgrType.Methods.SingleOrDefault(m => m.Name == "GetRecordingFolders" && m.Parameters.Count == 2 && m.Parameters[0].ParameterType.Name == "User")
+        ?? throw new Exception("No se encuentra LiveTvManager.GetRecordingFolders(User, CancellationToken)");
+    var getCancellation = module.GetMemberReferences().OfType<MethodReference>().FirstOrDefault(m => m.Name == "get_CancellationToken" && m.DeclaringType.Name == "IRequest")
+        ?? throw new Exception("No se encuentra IRequest.CancellationToken");
+    Console.WriteLine($"[dvr-exclusions] {createTimerApi.FullName}");
+
+    return () =>
+    {
+        var code = EnsureDvrCode(module);
+        var getUserManagerRef = module.ImportReference(getUserManager);
+        var getRequestRef = module.ImportReference(getRequest);
+        var getCancellationRef = module.ImportReference(getCancellation);
+        var getRecordingFoldersRef = module.ImportReference(getRecordingFolders);
+
+        // DvrCode.SyncExclusions(UserManager, _liveTvManager.GetRecordingFolders(GetUserForRequest(null,true), Request.CancellationToken));
+        void Inject(MethodDefinition handler)
+        {
+            var il = handler.Body.GetILProcessor();
+            var first = handler.Body.Instructions[0];
+            foreach (var ins in new[]
+            {
+                il.Create(OpCodes.Ldarg_0),
+                il.Create(OpCodes.Call, getUserManagerRef),          // UserManager (1.er arg)
+                il.Create(OpCodes.Ldarg_0),
+                il.Create(OpCodes.Ldfld, liveTvField),               // _liveTvManager (destino)
+                il.Create(OpCodes.Ldarg_0),
+                il.Create(OpCodes.Ldnull),
+                il.Create(OpCodes.Ldc_I4_1),
+                il.Create(OpCodes.Call, getUserRef),                 // GetUserForRequest(null, true)
+                il.Create(OpCodes.Ldarg_0),
+                il.Create(OpCodes.Call, getRequestRef),
+                il.Create(OpCodes.Callvirt, getCancellationRef),     // Request.CancellationToken
+                il.Create(OpCodes.Callvirt, getRecordingFoldersRef), // GetRecordingFolders(...) (2.º arg)
+                il.Create(OpCodes.Call, code["SyncExclusions"]),
+            })
+                il.InsertBefore(first, ins);
+        }
+        Inject(createTimerApi);
+        Inject(createSeriesApi);
     };
 }
 

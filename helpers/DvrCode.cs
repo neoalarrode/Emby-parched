@@ -357,6 +357,117 @@ namespace EmbyNoShare
             return IsAdmin(user) ? null : GetUserId(user);
         }
 
+        static long ReadLong(object o, string prop)
+        {
+            try
+            {
+                PropertyInfo p = o.GetType().GetProperty(prop);
+                object v = p != null ? p.GetValue(o) : null;
+                return v is long l ? l : (v is int i ? i : 0L);
+            }
+            catch (Exception)
+            {
+                return 0L;
+            }
+        }
+
+        static MethodInfo FindMethod(object obj, string name, int paramCount)
+        {
+            foreach (MethodInfo mi in obj.GetType().GetMethods())
+                if (mi.Name == name && mi.GetParameters().Length == paramCount)
+                    return mi;
+            return null;
+        }
+
+        static bool UnderAnyRoot(string path, System.Collections.Generic.List<string> roots)
+        {
+            if (string.IsNullOrEmpty(path))
+                return false;
+            foreach (string root in roots)
+                if (path == root || path.StartsWith(root + Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+                    || path.StartsWith(root + "/", StringComparison.Ordinal))
+                    return true;
+            return false;
+        }
+
+        /// <summary>Automatiza el aislamiento de la biblioteca de grabaciones con «carpetas excluidas» (UserPolicy.
+        /// ExcludedSubFolders), nativo de Emby: cada usuario normal excluye la carpeta de grabaciones de los DEMÁS; el
+        /// administrador no excluye ninguna (ve todo). Conserva las exclusiones ajenas a las grabaciones. Solo escribe
+        /// la política de un usuario si cambia. recordingFolders = BaseItem[] con las raíces de grabación.</summary>
+        public static void SyncExclusions(object userManager, object recordingFolders)
+        {
+            try
+            {
+                if (userManager == null)
+                    return;
+                var roots = new System.Collections.Generic.List<string>();
+                if (recordingFolders is Array rf)
+                    foreach (object f in rf)
+                    {
+                        string p = ReadStr(f, "Path");
+                        if (!string.IsNullOrEmpty(p))
+                            roots.Add(p);
+                    }
+                if (roots.Count == 0)
+                    return;
+                PropertyInfo usersProp = userManager.GetType().GetProperty("Users");
+                Array users = usersProp != null ? usersProp.GetValue(userManager) as Array : null;
+                if (users == null)
+                    return;
+                var names = new System.Collections.Generic.List<string>();
+                foreach (object u in users)
+                {
+                    string n = GetUserId(u);
+                    if (!string.IsNullOrEmpty(n))
+                        names.Add(SafeName(n));
+                }
+                MethodInfo getPolicy = FindMethod(userManager, "GetUserPolicy", 1);
+                MethodInfo updatePolicy = FindMethod(userManager, "UpdateUserPolicy", 2);
+                if (getPolicy == null || updatePolicy == null)
+                    return;
+                foreach (object u in users)
+                {
+                    string me = SafeName(GetUserId(u));
+                    object policy = getPolicy.Invoke(userManager, new object[] { u });
+                    if (policy == null)
+                        continue;
+                    PropertyInfo exProp = policy.GetType().GetProperty("ExcludedSubFolders");
+                    if (exProp == null || exProp.PropertyType != typeof(string[]))
+                        continue;
+                    string[] current = exProp.GetValue(policy) as string[] ?? new string[0];
+                    var keep = new System.Collections.Generic.List<string>();
+                    foreach (string e in current)
+                        if (!UnderAnyRoot(e, roots))
+                            keep.Add(e);                       // conserva exclusiones que no son de grabaciones
+                    if (!IsAdmin(u))
+                        foreach (string root in roots)
+                            foreach (string name in names)
+                                if (name != me)
+                                    keep.Add(Path.Combine(root, name));   // excluir la carpeta de los demás
+                    string[] desired = keep.ToArray();
+                    if (!SameSet(current, desired))
+                    {
+                        exProp.SetValue(policy, desired);
+                        updatePolicy.Invoke(userManager, new object[] { ReadLong(u, "InternalId"), policy });
+                    }
+                }
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        static bool SameSet(string[] a, string[] b)
+        {
+            if (a.Length != b.Length)
+                return false;
+            var set = new System.Collections.Generic.List<string>(a);
+            foreach (string x in b)
+                if (!set.Remove(x))
+                    return false;
+            return set.Count == 0;
+        }
+
         /// <summary>Filtra un QueryResult de grabaciones ya hechas (BaseItem con Path) para dejar solo las del usuario:
         /// las que están bajo su carpeta «&lt;raíz&gt;/&lt;usuario&gt;». Las raíces se sacan de manager.GetRecordingFolders(user).
         /// user admin o sin nombre, o si no se pueden leer las raíces -> no filtra. Devuelve el mismo objeto.</summary>
