@@ -147,6 +147,8 @@ var patches = new (string Assembly, string Marker, string Name, Func<ModuleDefin
     ("Emby.LiveTV", "DvrFolder", "dvr-folder", PrepareDvrFolder),
     ("Emby.LiveTV", "DvrRecordings", "dvr-recordings", PrepareDvrRecordings),
     ("Emby.Server.Implementations", "DvrBrowse", "dvr-browse", PrepareDvrBrowse),
+    ("Emby.Server.Implementations", "DvrLatest", "dvr-latest", PrepareDvrLatest),
+    ("Emby.Server.Implementations", "DvrNextUp", "dvr-nextup", PrepareDvrNextUp),
     // ("Emby.LiveTV", "DvrExclusions", "dvr-exclusions", PrepareDvrExclusions),  // DESACTIVADO: ExcludedSubFolders con rutas no aisla y rompia /LiveTv/Recordings; pendiente del formato correcto
     ("Emby.Server.MediaEncoding", "LiveSubtitlesAll", "live-subtitles-all", PrepareLiveSubtitlesAll),
     ("Emby.MediaEncoding.Logic", "LiveSubtitlesAll", "live-subtitles-all", PrepareLiveSubtitlesAll),
@@ -3016,6 +3018,89 @@ static Action? PrepareDvrBrowse(ModuleDefinition module)
                 {
                     if (eh.HandlerEnd == ret) eh.HandlerEnd = q;
                     if (eh.TryEnd == ret) eh.TryEnd = q;
+                }
+            }
+        }
+    };
+}
+
+// Grabaciones DVR por usuario, fase B (ÚLTIMOS AÑADIDOS): la fila «Últimos añadidos» del Inicio (/Items/Latest) NO pasa
+// por GetItemsResult, sino por UserViewManager.GetLatestItems(LatestItemsQuery, …) -> BaseItem[], así que dvr-browse no
+// la cubría y seguía enseñando las grabaciones de todos. Aquí se filtra ese array con DvrCode.FilterLatest(result,
+// query.UserId, this): oculta los items bajo «<raíz>/<otro usuario>». Como la consulta solo trae UserId (Int64), el
+// User se resuelve dentro con el IUserManager del propio UserViewManager. Admin y sin usuario: no se tocan.
+static Action? PrepareDvrLatest(ModuleDefinition module)
+{
+    var methods = module.GetTypes().SelectMany(t => t.Methods).Where(m => m.Name == "GetLatestItems" && !m.IsStatic && m.HasBody
+        && m.ReturnType.IsArray && m.ReturnType.Name == "BaseItem[]"
+        && m.Parameters.Count >= 1 && m.Parameters[0].ParameterType.Name == "LatestItemsQuery").ToList();
+    if (methods.Count == 0) throw new Exception("No se encuentra GetLatestItems(LatestItemsQuery, …) -> BaseItem[]");
+    var queryType = methods[0].Parameters[0].ParameterType.Resolve() ?? throw new Exception("No se resuelve LatestItemsQuery");
+    var userIdProp = queryType.Properties.FirstOrDefault(p => p.Name == "UserId" && p.GetMethod != null)
+        ?? throw new Exception("No se encuentra LatestItemsQuery.UserId");
+    var getUserId = module.ImportReference(userIdProp.GetMethod);
+    Console.WriteLine($"[dvr-latest] {methods.Count} sobrecarga(s) de GetLatestItems");
+
+    return () =>
+    {
+        var code = EnsureDvrCode(module);
+        foreach (var method in methods)
+        {
+            var il = method.Body.GetILProcessor();
+            foreach (var ret in method.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
+            {
+                // result = DvrCode.FilterLatest(result, query.UserId, this);  (query = arg1, this = arg0)
+                var q = il.Create(OpCodes.Ldarg_1);
+                il.InsertBefore(ret, q);
+                il.InsertBefore(ret, il.Create(OpCodes.Callvirt, getUserId));
+                il.InsertBefore(ret, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(ret, il.Create(OpCodes.Call, code["FilterLatest"]));
+                il.InsertBefore(ret, il.Create(OpCodes.Castclass, method.ReturnType));
+                foreach (var i in method.Body.Instructions)
+                    if (i.Operand == ret && i != q) i.Operand = q;
+                foreach (var eh in method.Body.ExceptionHandlers)
+                {
+                    if (eh.HandlerEnd == ret) eh.HandlerEnd = q;
+                    if (eh.TryEnd == ret) eh.TryEnd = q;
+                }
+            }
+        }
+    };
+}
+
+// Grabaciones DVR por usuario, fase B (SIGUIENTE / NextUp): la fila «Siguiente» del Inicio (GetNextUp(NextUpQuery, User,
+// …) -> QueryResult<BaseItem>) tampoco pasa por GetItemsResult. Aquí el User llega como parámetro directo (arg2), así que
+// se reutiliza DvrCode.FilterBrowse(result, user, this): oculta las grabaciones de otros usuarios. Las series normales
+// (NAS) no cuelgan de ninguna raíz, así que un «siguiente episodio» normal no se ve afectado. Admin y sin usuario: igual.
+static Action? PrepareDvrNextUp(ModuleDefinition module)
+{
+    var methods = module.GetTypes().SelectMany(t => t.Methods).Where(m => m.Name == "GetNextUp" && !m.IsStatic && m.HasBody
+        && m.ReturnType.Name == "QueryResult`1"
+        && m.Parameters.Count >= 2 && m.Parameters[0].ParameterType.Name == "NextUpQuery"
+        && m.Parameters[1].ParameterType.Name == "User").ToList();
+    if (methods.Count == 0) throw new Exception("No se encuentra GetNextUp(NextUpQuery, User, …) -> QueryResult`1");
+    Console.WriteLine($"[dvr-nextup] {methods.Count} sobrecarga(s) de GetNextUp");
+
+    return () =>
+    {
+        var code = EnsureDvrCode(module);
+        foreach (var method in methods)
+        {
+            var il = method.Body.GetILProcessor();
+            foreach (var ret in method.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
+            {
+                // result = DvrCode.FilterBrowse(result, user, this);  (user = arg2, this = arg0)
+                var u = il.Create(OpCodes.Ldarg_2);
+                il.InsertBefore(ret, u);
+                il.InsertBefore(ret, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(ret, il.Create(OpCodes.Call, code["FilterBrowse"]));
+                il.InsertBefore(ret, il.Create(OpCodes.Castclass, method.ReturnType));
+                foreach (var i in method.Body.Instructions)
+                    if (i.Operand == ret && i != u) i.Operand = u;
+                foreach (var eh in method.Body.ExceptionHandlers)
+                {
+                    if (eh.HandlerEnd == ret) eh.HandlerEnd = u;
+                    if (eh.TryEnd == ret) eh.TryEnd = u;
                 }
             }
         }

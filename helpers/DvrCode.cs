@@ -613,29 +613,12 @@ namespace EmbyNoShare
                 Array items = itemsProp != null ? itemsProp.GetValue(result) as Array : null;
                 if (items == null || items.Length == 0)
                     return result;
-                MethodInfo getById = null;
-                if (libraryManager != null)
-                    foreach (MethodInfo mi in libraryManager.GetType().GetMethods())
-                        if (mi.Name == "GetItemById" && mi.GetParameters().Length == 1 && mi.GetParameters()[0].ParameterType.Name == "Int64")
-                        { getById = mi; break; }
+                object libMgr;
+                MethodInfo getById = FindGetById(libraryManager, out libMgr);
                 var kept = new System.Collections.Generic.List<object>();
                 foreach (object it in items)
-                {
-                    string p = ItemPath(it, libraryManager, getById);
-                    bool hide = false;
-                    if (!string.IsNullOrEmpty(p))
-                        foreach (string root in roots)
-                        {
-                            string seg = SegmentUnder(p, root);
-                            if (seg != null && !string.Equals(seg, viewer, StringComparison.Ordinal))
-                            {
-                                hide = true;   // está en la carpeta de otro usuario
-                                break;
-                            }
-                        }
-                    if (!hide)
+                    if (!HiddenFromViewer(ItemPath(it, libMgr, getById), roots, viewer))
                         kept.Add(it);
-                }
                 if (kept.Count == items.Length)
                     return result;
                 Array dst = Array.CreateInstance(items.GetType().GetElementType(), kept.Count);
@@ -655,6 +638,109 @@ namespace EmbyNoShare
             {
             }
             return result;
+        }
+
+        /// <summary>true si 'path' cuelga de «&lt;alguna raíz&gt;/&lt;otro usuario&gt;» (hay que ocultarlo al viewer). Si no cuelga
+        /// de ninguna raíz (biblioteca normal) o la ruta es nula, NO se oculta.</summary>
+        static bool HiddenFromViewer(string path, string[] roots, string viewer)
+        {
+            if (string.IsNullOrEmpty(path))
+                return false;
+            foreach (string root in roots)
+            {
+                string seg = SegmentUnder(path, root);
+                if (seg != null && !string.Equals(seg, viewer, StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>Busca GetItemById(Int64) en 'manager'; si no lo tiene, en su campo ILibraryManager. Deja en 'target'
+        /// el objeto sobre el que invocarlo (el propio manager o su ILibraryManager). null si no hay.</summary>
+        static MethodInfo FindGetById(object manager, out object target)
+        {
+            target = manager;
+            if (manager == null)
+                return null;
+            foreach (MethodInfo mi in manager.GetType().GetMethods())
+                if (mi.Name == "GetItemById" && mi.GetParameters().Length == 1 && mi.GetParameters()[0].ParameterType.Name == "Int64")
+                    return mi;
+            foreach (FieldInfo fi in manager.GetType().GetFields(BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance))
+                if (fi.FieldType.Name == "ILibraryManager")
+                {
+                    object lm = fi.GetValue(manager);
+                    if (lm != null)
+                    {
+                        target = lm;
+                        foreach (MethodInfo mi in lm.GetType().GetMethods())
+                            if (mi.Name == "GetItemById" && mi.GetParameters().Length == 1 && mi.GetParameters()[0].ParameterType.Name == "Int64")
+                                return mi;
+                    }
+                }
+            return null;
+        }
+
+        /// <summary>Resuelve el objeto User a partir de un UserId (Int64) usando el IUserManager que tenga 'manager'
+        /// dentro. null si no se puede.</summary>
+        static object UserFromId(object manager, long userId)
+        {
+            try
+            {
+                if (manager == null || userId == 0)
+                    return null;
+                foreach (FieldInfo fi in manager.GetType().GetFields(BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance))
+                    if (fi.FieldType.Name == "IUserManager")
+                    {
+                        object um = fi.GetValue(manager);
+                        if (um == null)
+                            return null;
+                        foreach (MethodInfo mi in um.GetType().GetMethods())
+                            if (mi.Name == "GetUserById" && mi.GetParameters().Length == 1 && mi.GetParameters()[0].ParameterType.Name == "Int64")
+                                return mi.Invoke(um, new object[] { userId });
+                    }
+            }
+            catch (Exception)
+            {
+            }
+            return null;
+        }
+
+        /// <summary>Filtra el array de items de «Últimos añadidos» (/Items/Latest, GetLatestItems devuelve BaseItem[]):
+        /// oculta los que están bajo «&lt;raíz&gt;/&lt;otro usuario&gt;». Como la consulta solo trae UserId (Int64), el User se
+        /// resuelve con el IUserManager del gestor. Admin, usuario nulo o sin raíces -> no toca. Devuelve el array (el
+        /// mismo si no cambia nada, o uno nuevo filtrado del mismo tipo de elemento).</summary>
+        public static object FilterLatest(object items, long userId, object manager)
+        {
+            try
+            {
+                if (!(items is Array arr) || arr.Length == 0)
+                    return items;
+                object user = UserFromId(manager, userId);
+                if (user == null || IsAdmin(user))
+                    return items;
+                string viewer = SafeName(GetUserId(user));
+                if (string.IsNullOrEmpty(viewer) || viewer == "_")
+                    return items;
+                string[] roots = ReadRoots();
+                if (roots.Length == 0)
+                    return items;
+                object libMgr;
+                MethodInfo getById = FindGetById(manager, out libMgr);
+                var kept = new System.Collections.Generic.List<object>();
+                foreach (object it in arr)
+                    if (!HiddenFromViewer(ItemPath(it, libMgr, getById), roots, viewer))
+                        kept.Add(it);
+                if (kept.Count == arr.Length)
+                    return items;
+                Array dst = Array.CreateInstance(arr.GetType().GetElementType(), kept.Count);
+                for (int i = 0; i < kept.Count; i++)
+                    dst.SetValue(kept[i], i);
+                return dst;
+            }
+            catch (Exception)
+            {
+            }
+            return items;
         }
 
         /// <summary>Ruta de disco del item; si viene nula (item ligero), resuelve el item completo por InternalId.</summary>
