@@ -158,7 +158,7 @@ namespace EmbyNoShare
             try
             {
                 RememberRoot(root);   // apunta la raíz para que el motor de items aísle la navegación
-                string dir = SafeUnderRoot(root, SafeName(owner));
+                string dir = SafeUnderRoot(root, FolderName(owner));
                 if (dir == null)
                 {
                     Trace("UserBase", "nombre no seguro, uso la raiz comun");
@@ -192,6 +192,35 @@ namespace EmbyNoShare
             }
             string s = sb.ToString().Trim().TrimEnd('.');
             return s.Length == 0 ? "_" : s;
+        }
+
+        /// <summary>Nombre DEFINITIVO de la carpeta del usuario. Para un nombre normal (el saneado coincide con el
+        /// original) es el propio nombre: la carpeta sigue siendo «por nombre» y legible. Solo si al sanear cambia algo
+        /// (caracteres raros, «.»/«..», espacios/puntos al borde) se añade un sufijo determinista del nombre ORIGINAL,
+        /// para que dos nombres distintos que se sanean igual (p.ej. «..» y «_», o «../x» y «.._x») NO compartan carpeta.
+        /// Es determinista entre procesos, así que creación, borrado y filtros calculan siempre la misma carpeta.</summary>
+        static string FolderName(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+                return "_";
+            string safe = SafeName(name);
+            if (string.Equals(safe, name, StringComparison.Ordinal))
+                return safe;                       // nombre normal: carpeta = nombre tal cual
+            return safe + "~" + ShortHash(name);   // nombre saneado: desambiguar con el original
+        }
+
+        /// <summary>Hash FNV-1a de 32 bits en hex (8 dígitos), determinista entre procesos (no usa string.GetHashCode,
+        /// que está aleatorizado). Sirve de sufijo para desambiguar carpetas de nombres «raros».</summary>
+        static string ShortHash(string s)
+        {
+            uint h = 2166136261u;
+            if (s != null)
+                foreach (char c in s)
+                {
+                    h = (h ^ (byte)(c & 0xFF)) * 16777619u;
+                    h = (h ^ (byte)((c >> 8) & 0xFF)) * 16777619u;
+                }
+            return h.ToString("x8");
         }
 
         /// <summary>Devuelve «&lt;root&gt;/&lt;name&gt;» SOLO si es seguro para crear/borrar: nombre no vacío ni «.»/«..», sin
@@ -503,8 +532,8 @@ namespace EmbyNoShare
             {
                 if (user == null)
                     return;
-                string deleted = SafeName(GetUserId(user));
-                if (string.IsNullOrEmpty(deleted) || deleted == "_")
+                string deleted = FolderName(GetUserId(user));   // misma carpeta que al crear (coherente)
+                if (string.IsNullOrEmpty(deleted))
                     return;
                 string[] roots = ReadRoots();
                 foreach (string root in roots)
@@ -617,8 +646,8 @@ namespace EmbyNoShare
             {
                 if (result == null || user == null || IsAdmin(user))
                     return result;
-                string viewer = SafeName(GetUserId(user));
-                if (string.IsNullOrEmpty(viewer) || viewer == "_")
+                string viewer = FolderName(GetUserId(user));
+                if (string.IsNullOrEmpty(viewer))
                     return result;
                 string[] roots = ReadRoots();
                 if (roots.Length == 0)
@@ -732,8 +761,8 @@ namespace EmbyNoShare
                 object user = UserFromId(manager, userId);
                 if (user == null || IsAdmin(user))
                     return items;
-                string viewer = SafeName(GetUserId(user));
-                if (string.IsNullOrEmpty(viewer) || viewer == "_")
+                string viewer = FolderName(GetUserId(user));
+                if (string.IsNullOrEmpty(viewer))
                     return items;
                 string[] roots = ReadRoots();
                 if (roots.Length == 0)
@@ -800,7 +829,7 @@ namespace EmbyNoShare
                 string viewer = GetUserId(user);
                 if (string.IsNullOrEmpty(viewer))
                     return result;
-                string safe = SafeName(viewer);
+                string safe = FolderName(viewer);
                 var prefixes = new System.Collections.Generic.List<string>();
                 MethodInfo gf = null;
                 foreach (MethodInfo mi in manager.GetType().GetMethods())
