@@ -568,11 +568,16 @@ namespace EmbyNoShare
                         }
                 }
                 if (prefixes.Count == 0)
+                {
+                    Trace("Recordings", "viewer=" + viewer + " SIN raices -> no filtro");
                     return result;
+                }
                 PropertyInfo itemsProp = result.GetType().GetProperty("Items");
                 Array items = itemsProp != null ? itemsProp.GetValue(result) as Array : null;
                 if (items == null)
                     return result;
+                string firstPath = items.Length > 0 ? ReadStr(items.GetValue(0), "Path") : "(lista vacia)";
+                Trace("Recordings", "viewer=" + viewer + " prefijos=[" + string.Join(" | ", prefixes.ToArray()) + "] total=" + items.Length + " ej.ruta=" + (firstPath ?? "null"));
                 var kept = new System.Collections.Generic.List<object>();
                 for (int i = 0; i < items.Length; i++)
                 {
