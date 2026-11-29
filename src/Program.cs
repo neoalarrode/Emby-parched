@@ -145,6 +145,7 @@ var patches = new (string Assembly, string Marker, string Name, Func<ModuleDefin
     ("Emby.LiveTV", "DvrLimit", "dvr-limit", PrepareDvrLimit),
     ("Emby.LiveTV", "DvrIsolation", "dvr-isolation", PrepareDvrIsolation),
     ("Emby.LiveTV", "DvrFolder", "dvr-folder", PrepareDvrFolder),
+    ("Emby.LiveTV", "DvrRecordings", "dvr-recordings", PrepareDvrRecordings),
     ("Emby.Server.MediaEncoding", "LiveSubtitlesAll", "live-subtitles-all", PrepareLiveSubtitlesAll),
     ("Emby.MediaEncoding.Logic", "LiveSubtitlesAll", "live-subtitles-all", PrepareLiveSubtitlesAll),
     ("Emby.Server.MediaEncoding", "LiveSubtitlesJob", "live-subtitles-job", PrepareLiveSubtitlesJob),
@@ -2916,6 +2917,48 @@ static Instruction Ldarg(ILProcessor il, int index) => index switch
     3 => il.Create(OpCodes.Ldarg_3),
     _ => il.Create(OpCodes.Ldarg, il.Body.Method.Parameters[index - (il.Body.Method.IsStatic ? 0 : 1)]),
 };
+
+// Grabaciones DVR por usuario, fase B (contenido): en la lista de grabaciones ya hechas, cada usuario ve solo las
+// suyas. LiveTvManager.GetInternalRecordings(query, ...) devuelve los items (BaseItem con Path) y lleva el usuario en
+// query.User. Se envuelve el resultado con DvrCode.FilterRecordings(result, query.User, this), que deja solo las que
+// están bajo «<raíz>/<usuario>». Admin (o usuario nulo) ve todo. No hay bibliotecas ni permisos que tocar.
+static Action? PrepareDvrRecordings(ModuleDefinition module)
+{
+    var manager = module.GetType("Emby.LiveTV.LiveTvManager") ?? throw new Exception("No se encuentra LiveTvManager");
+    var method = manager.Methods.SingleOrDefault(m => m.Name == "GetInternalRecordings" && m.Parameters.Count >= 1
+        && m.Parameters[0].ParameterType.Name == "InternalItemsQuery" && m.ReturnType.Name == "QueryResult`1")
+        ?? throw new Exception("No se encuentra LiveTvManager.GetInternalRecordings(InternalItemsQuery, ...)");
+    var queryType = method.Parameters[0].ParameterType.Resolve() ?? throw new Exception("No se resuelve InternalItemsQuery");
+    PropertyDefinition? userProp = null;
+    for (var t = queryType; t != null && userProp == null; t = t.BaseType?.Resolve())
+        userProp = t.Properties.FirstOrDefault(p => p.Name == "User" && p.GetMethod != null);
+    if (userProp == null) throw new Exception("No se encuentra InternalItemsQuery.User");
+    var getUser = module.ImportReference(userProp.GetMethod);
+    Console.WriteLine($"[dvr-recordings] {method.FullName}");
+
+    return () =>
+    {
+        var code = EnsureDvrCode(module);
+        var il = method.Body.GetILProcessor();
+        foreach (var ret in method.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
+        {
+            // result = DvrCode.FilterRecordings(result, query.User, this);  (query = arg1, this = arg0)
+            var q = il.Create(OpCodes.Ldarg_1);
+            il.InsertBefore(ret, q);
+            il.InsertBefore(ret, il.Create(OpCodes.Callvirt, getUser));
+            il.InsertBefore(ret, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(ret, il.Create(OpCodes.Call, code["FilterRecordings"]));
+            il.InsertBefore(ret, il.Create(OpCodes.Castclass, method.ReturnType));
+            foreach (var i in method.Body.Instructions)
+                if (i.Operand == ret && i != q) i.Operand = q;
+            foreach (var eh in method.Body.ExceptionHandlers)
+            {
+                if (eh.HandlerEnd == ret) eh.HandlerEnd = q;
+                if (eh.TryEnd == ret) eh.TryEnd = q;
+            }
+        }
+    };
+}
 
 static Dictionary<string, MethodDefinition> CopyHelpers(ModuleDefinition module, string typeName, string name)
 {

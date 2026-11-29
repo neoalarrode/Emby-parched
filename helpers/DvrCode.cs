@@ -357,6 +357,69 @@ namespace EmbyNoShare
             return IsAdmin(user) ? null : GetUserId(user);
         }
 
+        /// <summary>Filtra un QueryResult de grabaciones ya hechas (BaseItem con Path) para dejar solo las del usuario:
+        /// las que están bajo su carpeta «&lt;raíz&gt;/&lt;usuario&gt;». Las raíces se sacan de manager.GetRecordingFolders(user).
+        /// user admin o sin nombre, o si no se pueden leer las raíces -> no filtra. Devuelve el mismo objeto.</summary>
+        public static object FilterRecordings(object result, object user, object manager)
+        {
+            try
+            {
+                if (result == null || user == null || IsAdmin(user))
+                    return result;
+                string viewer = GetUserId(user);
+                if (string.IsNullOrEmpty(viewer))
+                    return result;
+                string safe = SafeName(viewer);
+                var prefixes = new System.Collections.Generic.List<string>();
+                MethodInfo gf = null;
+                foreach (MethodInfo mi in manager.GetType().GetMethods())
+                    if (mi.Name == "GetRecordingFolders" && mi.GetParameters().Length == 2) { gf = mi; break; }
+                if (gf != null)
+                {
+                    object fo = gf.Invoke(manager, new object[] { user, default(System.Threading.CancellationToken) });
+                    if (fo is Array arr)
+                        foreach (object folder in arr)
+                        {
+                            string rp = ReadStr(folder, "Path");
+                            if (!string.IsNullOrEmpty(rp))
+                                prefixes.Add(Path.Combine(rp, safe));
+                        }
+                }
+                if (prefixes.Count == 0)
+                    return result;
+                PropertyInfo itemsProp = result.GetType().GetProperty("Items");
+                Array items = itemsProp != null ? itemsProp.GetValue(result) as Array : null;
+                if (items == null)
+                    return result;
+                var kept = new System.Collections.Generic.List<object>();
+                for (int i = 0; i < items.Length; i++)
+                {
+                    object it = items.GetValue(i);
+                    string p = ReadStr(it, "Path");
+                    bool mine = false;
+                    if (!string.IsNullOrEmpty(p))
+                        foreach (string pre in prefixes)
+                            if (p == pre || p.StartsWith(pre + Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+                                || p.StartsWith(pre + "/", StringComparison.Ordinal)) { mine = true; break; }
+                    if (mine)
+                        kept.Add(it);
+                }
+                if (kept.Count == items.Length)
+                    return result;
+                Array dst = Array.CreateInstance(items.GetType().GetElementType(), kept.Count);
+                for (int i = 0; i < kept.Count; i++)
+                    dst.SetValue(kept[i], i);
+                itemsProp.SetValue(result, dst);
+                PropertyInfo countProp = result.GetType().GetProperty("TotalRecordCount");
+                if (countProp != null && countProp.CanWrite)
+                    countProp.SetValue(result, kept.Count);
+            }
+            catch (Exception)
+            {
+            }
+            return result;
+        }
+
         /// <summary>Quita de una lista (IList de timers) los que NO son del viewer (deja los suyos y los sin dueño).
         /// Si viewer es null (admin o acción interna) no toca nada. Modifica la lista en el sitio.</summary>
         public static void RemoveNotOwned(object list, string viewer)
