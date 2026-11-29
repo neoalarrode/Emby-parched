@@ -6,3 +6,4 @@ src/obj/
 *.deb
 helpers/out/
 __pycache__/
+src/out/

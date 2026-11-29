@@ -157,6 +157,7 @@ namespace EmbyNoShare
                 return root;
             try
             {
+                RememberRoot(root);   // apunta la raíz para que el motor de items aísle la navegación
                 string dir = Path.Combine(root, SafeName(owner));
                 if (!Directory.Exists(dir))
                     Directory.CreateDirectory(dir);
@@ -528,6 +529,134 @@ namespace EmbyNoShare
             return i >= 0 ? p.Substring(i + 1) : p;
         }
 
+        // --- Aislamiento de la biblioteca navegada (motor de items, otra DLL) ---
+        // Fichero compartido con las carpetas raíz de grabación: lo escribe el lado de TV en directo (al grabar o al
+        // listar grabaciones) y lo lee el filtro del motor de items. Así el motor sabe qué rutas son de grabaciones.
+        static string RootsFile()
+        {
+            return Path.Combine(Path.GetTempPath(), "emby-dvr-roots.txt");
+        }
+
+        /// <summary>Apunta una carpeta raíz de grabación en el fichero compartido (sin duplicar).</summary>
+        public static void RememberRoot(string root)
+        {
+            if (string.IsNullOrEmpty(root))
+                return;
+            try
+            {
+                string f = RootsFile();
+                var set = new System.Collections.Generic.List<string>(ReadRoots());
+                if (set.Contains(root))
+                    return;
+                set.Add(root);
+                File.WriteAllText(f, string.Join("\n", set.ToArray()));
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        static string[] ReadRoots()
+        {
+            try
+            {
+                string f = RootsFile();
+                if (!File.Exists(f))
+                    return new string[0];
+                var list = new System.Collections.Generic.List<string>();
+                foreach (string line in File.ReadAllLines(f))
+                    if (!string.IsNullOrEmpty(line))
+                        list.Add(line);
+                return list.ToArray();
+            }
+            catch (Exception)
+            {
+                return new string[0];
+            }
+        }
+
+        /// <summary>Primer segmento de 'path' justo DESPUÉS de 'root' (el nombre de la carpeta de usuario); null si
+        /// 'path' no cuelga de 'root'.</summary>
+        static string SegmentUnder(string path, string root)
+        {
+            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(root))
+                return null;
+            string r = root.TrimEnd('/', '\\');
+            if (path.Length <= r.Length + 1)
+                return null;
+            if (!path.StartsWith(r, StringComparison.Ordinal))
+                return null;
+            char sep = path[r.Length];
+            if (sep != '/' && sep != '\\')
+                return null;
+            string rest = path.Substring(r.Length + 1);
+            int i = rest.IndexOfAny(new char[] { '/', '\\' });
+            return i >= 0 ? rest.Substring(0, i) : rest;
+        }
+
+        /// <summary>Filtra el resultado de una consulta de items (navegación de biblioteca): oculta los items que están
+        /// bajo «&lt;raíz de grabación&gt;/&lt;otro usuario&gt;». Solo actúa con un usuario no administrador; las consultas
+        /// internas (sin usuario) o del admin no se tocan. Devuelve el mismo objeto.</summary>
+        public static object FilterBrowse(object result, object user, object libraryManager)
+        {
+            try
+            {
+                if (result == null || user == null || IsAdmin(user))
+                    return result;
+                string viewer = SafeName(GetUserId(user));
+                if (string.IsNullOrEmpty(viewer) || viewer == "_")
+                    return result;
+                string[] roots = ReadRoots();
+                if (roots.Length == 0)
+                    return result;
+                PropertyInfo itemsProp = result.GetType().GetProperty("Items");
+                Array items = itemsProp != null ? itemsProp.GetValue(result) as Array : null;
+                if (items == null || items.Length == 0)
+                    return result;
+                MethodInfo getById = null;
+                if (libraryManager != null)
+                    foreach (MethodInfo mi in libraryManager.GetType().GetMethods())
+                        if (mi.Name == "GetItemById" && mi.GetParameters().Length == 1 && mi.GetParameters()[0].ParameterType.Name == "Int64")
+                        { getById = mi; break; }
+                var kept = new System.Collections.Generic.List<object>();
+                foreach (object it in items)
+                {
+                    string p = ItemPath(it, libraryManager, getById);
+                    bool hide = false;
+                    if (!string.IsNullOrEmpty(p))
+                        foreach (string root in roots)
+                        {
+                            string seg = SegmentUnder(p, root);
+                            if (seg != null && !string.Equals(seg, viewer, StringComparison.Ordinal))
+                            {
+                                hide = true;   // está en la carpeta de otro usuario
+                                break;
+                            }
+                        }
+                    if (!hide)
+                        kept.Add(it);
+                }
+                if (kept.Count == items.Length)
+                    return result;
+                Array dst = Array.CreateInstance(items.GetType().GetElementType(), kept.Count);
+                for (int i = 0; i < kept.Count; i++)
+                    dst.SetValue(kept[i], i);
+                itemsProp.SetValue(result, dst);
+                PropertyInfo countProp = result.GetType().GetProperty("TotalRecordCount");
+                if (countProp != null && countProp.CanWrite)
+                {
+                    object tc = countProp.GetValue(result);
+                    int removed = items.Length - kept.Count;
+                    if (tc is int n)
+                        countProp.SetValue(result, n - removed < kept.Count ? kept.Count : n - removed);
+                }
+            }
+            catch (Exception)
+            {
+            }
+            return result;
+        }
+
         /// <summary>Ruta de disco del item; si viene nula (item ligero), resuelve el item completo por InternalId.</summary>
         static string ItemPath(object item, object libMgr, MethodInfo getById)
         {
@@ -584,7 +713,10 @@ namespace EmbyNoShare
                         {
                             string rp = ReadStr(folder, "Path");
                             if (!string.IsNullOrEmpty(rp))
+                            {
+                                RememberRoot(rp);   // apunta la raíz para el aislamiento de navegación
                                 prefixes.Add(Path.Combine(rp, safe));
+                            }
                         }
                 }
                 if (prefixes.Count == 0)

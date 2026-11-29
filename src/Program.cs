@@ -146,6 +146,7 @@ var patches = new (string Assembly, string Marker, string Name, Func<ModuleDefin
     ("Emby.LiveTV", "DvrIsolation", "dvr-isolation", PrepareDvrIsolation),
     ("Emby.LiveTV", "DvrFolder", "dvr-folder", PrepareDvrFolder),
     ("Emby.LiveTV", "DvrRecordings", "dvr-recordings", PrepareDvrRecordings),
+    ("Emby.Server.Implementations", "DvrBrowse", "dvr-browse", PrepareDvrBrowse),
     // ("Emby.LiveTV", "DvrExclusions", "dvr-exclusions", PrepareDvrExclusions),  // DESACTIVADO: ExcludedSubFolders con rutas no aisla y rompia /LiveTv/Recordings; pendiente del formato correcto
     ("Emby.Server.MediaEncoding", "LiveSubtitlesAll", "live-subtitles-all", PrepareLiveSubtitlesAll),
     ("Emby.MediaEncoding.Logic", "LiveSubtitlesAll", "live-subtitles-all", PrepareLiveSubtitlesAll),
@@ -2956,6 +2957,66 @@ static Action? PrepareDvrRecordings(ModuleDefinition module)
             {
                 if (eh.HandlerEnd == ret) eh.HandlerEnd = q;
                 if (eh.TryEnd == ret) eh.TryEnd = q;
+            }
+        }
+    };
+}
+
+// Grabaciones DVR por usuario, fase B (NAVEGACIÓN): aislamiento total al navegar la biblioteca (Inicio, buscador,
+// Series, Últimos añadidos, colecciones…), no solo en /LiveTv/Recordings. LibraryManager.GetItemsResult(
+// InternalItemsQuery, …) devuelve los items de CUALQUIER consulta de biblioteca; cuando la consulta lleva un usuario
+// normal (query.User != null y no admin) se filtra el resultado con DvrCode.FilterBrowse(result, query.User, this):
+// oculta los items que están bajo «<raíz de grabación>/<otro usuario>». Las raíces las apunta el lado de TV en directo
+// (al grabar y al listar grabaciones) en un fichero compartido que este motor lee. Las consultas internas (sin usuario)
+// y las del admin no se tocan, así que el alcance se limita a la navegación de una persona; y las bibliotecas normales
+// (pelis/series del NAS) no cuelgan de ninguna raíz de grabación, así que no se ven afectadas. Es el motor central de
+// items (riesgo asumido): por eso solo actúa con usuario, es idempotente (refiltrar lo ya filtrado no quita nada) y si
+// no hay grabaciones el fichero de raíces está vacío y FilterBrowse sale al momento sin recorrer nada.
+static Action? PrepareDvrBrowse(ModuleDefinition module)
+{
+    // LibraryManager: el único tipo que declara GetItemsResult(InternalItemsQuery, IDataContext, CancellationToken)
+    // -> QueryResult`1 (tipo con nombre ofuscado en 4.11.0.19, "LibraryManager" en 4.11.0.9).
+    var manager = module.GetTypes().SingleOrDefault(t => t.Methods.Any(m => m.Name == "GetItemsResult"
+        && !m.IsStatic && m.ReturnType.Name == "QueryResult`1" && m.Parameters.Count == 3
+        && m.Parameters[0].ParameterType.Name == "InternalItemsQuery"
+        && m.Parameters[1].ParameterType.Name == "IDataContext"))
+        ?? throw new Exception("No se encuentra LibraryManager (GetItemsResult(InternalItemsQuery, IDataContext, CancellationToken))");
+    // Todas las sobrecargas de GetItemsResult (query solo / query+ct / query+dataContext+ct): se filtran todas, por si
+    // la navegación entra por cualquiera. Refiltrar un resultado ya filtrado no quita nada (idempotente).
+    var methods = manager.Methods.Where(m => m.Name == "GetItemsResult" && !m.IsStatic && m.HasBody
+        && m.ReturnType.Name == "QueryResult`1" && m.Parameters.Count >= 1
+        && m.Parameters[0].ParameterType.Name == "InternalItemsQuery").ToList();
+    if (methods.Count == 0) throw new Exception("No hay sobrecargas con cuerpo de GetItemsResult en LibraryManager");
+    var queryType = methods[0].Parameters[0].ParameterType.Resolve() ?? throw new Exception("No se resuelve InternalItemsQuery");
+    PropertyDefinition? userProp = null;
+    for (var t = queryType; t != null && userProp == null; t = t.BaseType?.Resolve())
+        userProp = t.Properties.FirstOrDefault(p => p.Name == "User" && p.GetMethod != null);
+    if (userProp == null) throw new Exception("No se encuentra InternalItemsQuery.User");
+    var getUser = module.ImportReference(userProp.GetMethod);
+    Console.WriteLine($"[dvr-browse] {manager.FullName} · {methods.Count} sobrecarga(s) de GetItemsResult");
+
+    return () =>
+    {
+        var code = EnsureDvrCode(module);
+        foreach (var method in methods)
+        {
+            var il = method.Body.GetILProcessor();
+            foreach (var ret in method.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
+            {
+                // result = DvrCode.FilterBrowse(result, query.User, this);  (query = arg1, this = arg0)
+                var q = il.Create(OpCodes.Ldarg_1);
+                il.InsertBefore(ret, q);
+                il.InsertBefore(ret, il.Create(OpCodes.Callvirt, getUser));
+                il.InsertBefore(ret, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(ret, il.Create(OpCodes.Call, code["FilterBrowse"]));
+                il.InsertBefore(ret, il.Create(OpCodes.Castclass, method.ReturnType));
+                foreach (var i in method.Body.Instructions)
+                    if (i.Operand == ret && i != q) i.Operand = q;
+                foreach (var eh in method.Body.ExceptionHandlers)
+                {
+                    if (eh.HandlerEnd == ret) eh.HandlerEnd = q;
+                    if (eh.TryEnd == ret) eh.TryEnd = q;
+                }
             }
         }
     };
