@@ -2515,8 +2515,9 @@ static Action? PrepareDvrOwner(ModuleDefinition module)
     // existing y borraría el dueño. Se conserva: se lee al entrar y se repone al salir.
     var updateExisting = EmbyTvMethod(module, m => m.Name == "UpdateExistingTimerWithNewMetadata" && m.IsStatic && m.Parameters.Count == 2 && m.Parameters[0].ParameterType.Name == "TimerInfo", "EmbyTV.UpdateExistingTimerWithNewMetadata");
     // CopyProgramInfoToTimerInfo(program, timer) hace timer.ProviderIds = program.ProviderIds en VARIAS rutas (crear,
-    // disparar la grabación, serie). Se conserva el dueño del timer (arg2) igual: se lee al entrar y se repone al salir.
-    var copyProgram = EmbyTvMethod(module, m => m.Name == "CopyProgramInfoToTimerInfo" && !m.IsStatic && m.Parameters.Count == 2 && m.Parameters[1].ParameterType.Name == "TimerInfo", "EmbyTV.CopyProgramInfoToTimerInfo");
+    // disparar la grabación, serie). Se conserva el dueño del timer igual: se lee al entrar y se repone al salir.
+    // OJO: en 4.11.0.9 es ESTÁTICO y en 4.11.0.19 de instancia; el índice del argumento del timer se calcula abajo.
+    var copyProgram = EmbyTvMethod(module, m => m.Name == "CopyProgramInfoToTimerInfo" && m.Parameters.Count == 2 && m.Parameters[1].ParameterType.Name == "TimerInfo", "EmbyTV.CopyProgramInfoToTimerInfo");
     Console.WriteLine($"[dvr-owner] {createTimerApi.FullName}; {createTimer.FullName}; {createForSeries.FullName}");
 
     return () =>
@@ -2616,8 +2617,18 @@ static Action? PrepareDvrOwner(ModuleDefinition module)
                 }
             }
         }
-        PreserveOwner(updateExisting, 0);   // static(existing, updated): existing = arg0
-        PreserveOwner(copyProgram, 2);      // instance(program, timer): timer = arg2
+        // Índice ldarg del argumento TimerInfo cuyo dueño conservar (el 1.º para updateExisting: existing; el 2.º para
+        // copyProgram: timer). +1 si el método es de instancia (arg0 = this). Así vale para estático y de instancia.
+        int TimerArgOf(MethodDefinition m, int whichTimerParam)
+        {
+            int seen = 0;
+            for (int i = 0; i < m.Parameters.Count; i++)
+                if (m.Parameters[i].ParameterType.Name == "TimerInfo" && ++seen == whichTimerParam)
+                    return i + (m.IsStatic ? 0 : 1);
+            throw new Exception("No se encuentra el argumento TimerInfo en " + m.Name);
+        }
+        PreserveOwner(updateExisting, TimerArgOf(updateExisting, 1));   // existing (1.er TimerInfo)
+        PreserveOwner(copyProgram, TimerArgOf(copyProgram, 1));         // timer (el único TimerInfo; LiveTvProgram no cuenta)
 
         // En EmbyTV.CreateTimerInfoForSeries(series, ...) -> TimerInfo: copiar el dueño de la serie al timer devuelto.
         {
