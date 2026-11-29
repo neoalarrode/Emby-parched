@@ -528,6 +528,26 @@ namespace EmbyNoShare
             return i >= 0 ? p.Substring(i + 1) : p;
         }
 
+        /// <summary>Ruta de disco del item; si viene nula (item ligero), resuelve el item completo por InternalId.</summary>
+        static string ItemPath(object item, object libMgr, MethodInfo getById)
+        {
+            string p = ReadStr(item, "Path");
+            if (!string.IsNullOrEmpty(p) || libMgr == null || getById == null)
+                return p;
+            try
+            {
+                long id = ReadLong(item, "InternalId");
+                if (id == 0)
+                    return p;
+                object full = getById.Invoke(libMgr, new object[] { id });
+                return full != null ? ReadStr(full, "Path") : p;
+            }
+            catch (Exception)
+            {
+                return p;
+            }
+        }
+
         static bool SameSet(string[] a, string[] b)
         {
             if (a.Length != b.Length)
@@ -576,13 +596,23 @@ namespace EmbyNoShare
                 Array items = itemsProp != null ? itemsProp.GetValue(result) as Array : null;
                 if (items == null)
                     return result;
-                string firstPath = items.Length > 0 ? ReadStr(items.GetValue(0), "Path") : "(lista vacia)";
+                // Tras un refresco de biblioteca, los items pueden venir «ligeros» sin Path; se resuelve el item completo
+                // por su InternalId con el ILibraryManager que ya tiene el LiveTvManager.
+                object libMgr = null;
+                MethodInfo getById = null;
+                foreach (FieldInfo fi in manager.GetType().GetFields(BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance))
+                    if (fi.FieldType.Name == "ILibraryManager") { libMgr = fi.GetValue(manager); break; }
+                if (libMgr != null)
+                    foreach (MethodInfo mi in libMgr.GetType().GetMethods())
+                        if (mi.Name == "GetItemById" && mi.GetParameters().Length == 1 && mi.GetParameters()[0].ParameterType.Name == "Int64")
+                        { getById = mi; break; }
+                string firstPath = items.Length > 0 ? ItemPath(items.GetValue(0), libMgr, getById) : "(lista vacia)";
                 Trace("Recordings", "viewer=" + viewer + " prefijos=[" + string.Join(" | ", prefixes.ToArray()) + "] total=" + items.Length + " ej.ruta=" + (firstPath ?? "null"));
                 var kept = new System.Collections.Generic.List<object>();
                 for (int i = 0; i < items.Length; i++)
                 {
                     object it = items.GetValue(i);
-                    string p = ReadStr(it, "Path");
+                    string p = ItemPath(it, libMgr, getById);
                     bool mine = false;
                     if (!string.IsNullOrEmpty(p))
                         foreach (string pre in prefixes)
