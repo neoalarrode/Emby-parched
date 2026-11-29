@@ -535,13 +535,15 @@ namespace EmbyNoShare
         /// <summary>Al borrar un usuario: borra su carpeta de grabaciones «&lt;raíz&gt;/&lt;usuario&gt;» y todo lo grabado, en
         /// cada raíz de grabación conocida (fichero de raíces que escribe el lado de TV en directo). Idempotente: si la
         /// carpeta no existe, no hace nada. No hay exclusiones que limpiar (ese enfoque se descartó).</summary>
-        public static void OnUserDeleted(object user)
+        public static void OnUserDeleted(object userManager, object user)
         {
             try
             {
                 if (user == null)
                     return;
-                string deleted = FolderName(GetUserId(user));   // misma carpeta que al crear (coherente)
+                string owner = GetUserId(user);                 // nombre crudo (como se guarda el dueño en el timer)
+                CancelUserTimers(userManager, owner);           // cancela sus timers/series antes de borrar (best-effort)
+                string deleted = FolderName(owner);             // misma carpeta que al crear (coherente)
                 if (string.IsNullOrEmpty(deleted))
                     return;
                 string[] roots = ReadRoots();
@@ -570,6 +572,134 @@ namespace EmbyNoShare
             catch (Exception)
             {
             }
+        }
+
+        /// <summary>Cancela todos los timers y series-timers cuyo dueño es 'owner' (el usuario que se borra), para que no
+        /// sigan grabando a nombre de un usuario que ya no existe. Best-effort y TODO en try/catch: si algo del camino
+        /// por reflexión falla, no cancela nada (comportamiento anterior) pero nunca rompe el borrado del usuario.
+        /// Camino: UserManager -> IServerApplicationHost.Resolve&lt;ILiveTvManager&gt;() -> LiveTvManager._embyTvProvider
+        /// (EmbyTV) -> GetTimers()/GetSeriesTimers() (internos, con dueño) -> ILiveTvManager.CancelTimer(id)/CancelSeriesTimer(id).</summary>
+        static void CancelUserTimers(object userManager, string owner)
+        {
+            try
+            {
+                if (userManager == null || string.IsNullOrEmpty(owner))
+                    return;
+                object appHost = FieldByTypeName(userManager, "IServerApplicationHost");
+                object ltm = ResolveService(appHost, "MediaBrowser.Controller.LiveTv.ILiveTvManager");
+                if (ltm == null)
+                    return;
+                object embyTv = FieldByTypeName(ltm, "EmbyTV");
+                if (embyTv == null)
+                    return;
+                CancelMatching(ltm, embyTv, "GetTimers", "CancelTimer", owner);
+                CancelMatching(ltm, embyTv, "GetSeriesTimers", "CancelSeriesTimer", owner);
+            }
+            catch (Exception e)
+            {
+                Trace("UserDeleted", "CancelUserTimers excepcion: " + e.Message);
+            }
+        }
+
+        /// <summary>Saca los timers de 'embyTv' con el getter indicado (GetTimers/GetSeriesTimers), recoge los Id de los
+        /// que son de 'owner' y luego los cancela con el método indicado de 'ltm'. Recoge primero y cancela después
+        /// (cancelar modifica la colección). Cada cancelación en su propio try.</summary>
+        static void CancelMatching(object ltm, object embyTv, string getter, string canceller, string owner)
+        {
+            try
+            {
+                MethodInfo g = embyTv.GetType().GetMethod(getter, Type.EmptyTypes);
+                object list = g != null ? g.Invoke(embyTv, null) : null;
+                var ids = new System.Collections.Generic.List<string>();
+                if (list is IEnumerable en)
+                    foreach (object t in en)
+                        if (string.Equals(GetOwnerId(t), owner, StringComparison.Ordinal))
+                        {
+                            string id = ReadStr(t, "Id");
+                            if (!string.IsNullOrEmpty(id))
+                                ids.Add(id);
+                        }
+                if (ids.Count == 0)
+                    return;
+                MethodInfo c = null;
+                foreach (MethodInfo mi in ltm.GetType().GetMethods())
+                    if (mi.Name == canceller && mi.GetParameters().Length == 1 && mi.GetParameters()[0].ParameterType.Name == "String")
+                    { c = mi; break; }
+                if (c == null)
+                    return;
+                foreach (string id in ids)
+                    try
+                    {
+                        c.Invoke(ltm, new object[] { id });
+                        Trace("UserDeleted", canceller + " " + id + " de " + owner);
+                    }
+                    catch (Exception)
+                    {
+                    }
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        /// <summary>appHost.Resolve&lt;T&gt;() por reflexión, donde T es el tipo (interfaz) de nombre completo dado, buscado
+        /// entre los ensamblados cargados. null si no se puede.</summary>
+        static object ResolveService(object appHost, string typeFullName)
+        {
+            try
+            {
+                if (appHost == null)
+                    return null;
+                Type t = FindLoadedType(typeFullName);
+                if (t == null)
+                    return null;
+                foreach (MethodInfo mi in appHost.GetType().GetMethods())
+                    if (mi.Name == "Resolve" && mi.IsGenericMethodDefinition && mi.GetParameters().Length == 0)
+                        return mi.MakeGenericMethod(t).Invoke(appHost, null);
+            }
+            catch (Exception)
+            {
+            }
+            return null;
+        }
+
+        static Type FindLoadedType(string fullName)
+        {
+            try
+            {
+                foreach (System.Reflection.Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    try
+                    {
+                        Type t = asm.GetType(fullName);
+                        if (t != null)
+                            return t;
+                    }
+                    catch (Exception)
+                    {
+                    }
+                }
+            }
+            catch (Exception)
+            {
+            }
+            return null;
+        }
+
+        /// <summary>Primer valor de campo de 'obj' (recorriendo la jerarquía) cuyo tipo se llama 'typeName'. null si no hay.</summary>
+        static object FieldByTypeName(object obj, string typeName)
+        {
+            if (obj == null)
+                return null;
+            for (Type t = obj.GetType(); t != null; t = t.BaseType)
+                foreach (FieldInfo fi in t.GetFields(BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+                    if (fi.FieldType.Name == typeName)
+                    {
+                        object v = fi.GetValue(obj);
+                        if (v != null)
+                            return v;
+                    }
+            return null;
         }
 
         static string LastSegment(string path)

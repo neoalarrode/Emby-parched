@@ -3114,10 +3114,12 @@ static Action? PrepareDvrNextUp(ModuleDefinition module)
     };
 }
 
-// Grabaciones DVR por usuario: al BORRAR un usuario, borrar su carpeta de grabaciones y todo lo grabado. Se engancha en
+// Grabaciones DVR por usuario: al BORRAR un usuario, CANCELAR sus timers/series (para que no sigan grabando a nombre de
+// un usuario que ya no existe) y BORRAR su carpeta de grabaciones y todo lo grabado. Se engancha en
 // UserManager.DeleteUser(User) (Emby.Server.Implementations; hay dos tipos con ese método, se parchean los dos: uno
-// delega en el otro, y OnUserDeleted es idempotente). Se inyecta al ENTRAR (el objeto User aún es válido para leer su
-// nombre): DvrCode.OnUserDeleted(user) borra «<raíz>/<usuario>» en cada raíz de grabación conocida.
+// delega en el otro, y OnUserDeleted es idempotente). Se inyecta al ENTRAR (el objeto User aún es válido y los timers
+// aún existen): DvrCode.OnUserDeleted(this, user) —this = UserManager— cancela los timers del usuario (best-effort, vía
+// IServerApplicationHost.Resolve<ILiveTvManager>()) y luego borra «<raíz>/<usuario>» en cada raíz conocida.
 static Action? PrepareDvrUserDelete(ModuleDefinition module)
 {
     var methods = module.GetTypes().SelectMany(t => t.Methods).Where(m => m.Name == "DeleteUser" && !m.IsStatic && m.HasBody
@@ -3132,7 +3134,8 @@ static Action? PrepareDvrUserDelete(ModuleDefinition module)
         {
             var il = method.Body.GetILProcessor();
             var first = method.Body.Instructions[0];
-            // DvrCode.OnUserDeleted(user);  (user = arg1)
+            // DvrCode.OnUserDeleted(this, user);  (this/userManager = arg0, user = arg1)
+            il.InsertBefore(first, il.Create(OpCodes.Ldarg_0));
             il.InsertBefore(first, il.Create(OpCodes.Ldarg_1));
             il.InsertBefore(first, il.Create(OpCodes.Call, code["OnUserDeleted"]));
         }
