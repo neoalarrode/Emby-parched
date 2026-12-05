@@ -807,25 +807,17 @@ namespace EmbyNoShare
                 Array items = itemsProp != null ? itemsProp.GetValue(result) as Array : null;
                 if (items == null || items.Length == 0)
                     return result;
-                object libMgr;
-                MethodInfo getById = FindGetById(libraryManager, out libMgr);
-                var kept = new System.Collections.Generic.List<object>();
-                foreach (object it in items)
-                    if (!HiddenFromViewer(ItemPath(it, libMgr, getById), roots, viewer))
-                        kept.Add(it);
-                if (kept.Count == items.Length)
-                    return result;
-                Array dst = Array.CreateInstance(items.GetType().GetElementType(), kept.Count);
-                for (int i = 0; i < kept.Count; i++)
-                    dst.SetValue(kept[i], i);
-                itemsProp.SetValue(result, dst);
+                Array filtered = FastFilter(items, roots, viewer);
+                if (ReferenceEquals(filtered, items))
+                    return result;                       // nada que ocultar: no se toca el resultado
+                int removed = items.Length - filtered.Length;
+                itemsProp.SetValue(result, filtered);
                 PropertyInfo countProp = result.GetType().GetProperty("TotalRecordCount");
                 if (countProp != null && countProp.CanWrite)
                 {
                     object tc = countProp.GetValue(result);
-                    int removed = items.Length - kept.Count;
                     if (tc is int n)
-                        countProp.SetValue(result, n - removed < kept.Count ? kept.Count : n - removed);
+                        countProp.SetValue(result, n - removed < filtered.Length ? filtered.Length : n - removed);
                 }
             }
             catch (Exception)
@@ -847,6 +839,53 @@ namespace EmbyNoShare
                     return true;
             }
             return false;
+        }
+
+        /// <summary>Filtra un array de items de forma BARATA (crítico para producción: se ejecuta en CADA consulta de
+        /// usuario sobre bibliotecas enormes). Claves de rendimiento: (1) resuelve la propiedad «Path» por reflexión UNA
+        /// sola vez (no por ítem); (2) NUNCA pide el ítem a la base de datos por ruta nula (eso es lo que disparaba el
+        /// coste: GetItemById por ítem) — un ítem sin ruta se trata como «no es grabación» y se deja; (3) primera pasada
+        /// solo para ver si hay ALGO que ocultar: si no, devuelve el MISMO array sin asignar nada (el caso normal, una
+        /// biblioteca sin grabaciones de otros). Solo construye un array nuevo cuando de verdad se oculta algo.</summary>
+        static Array FastFilter(Array items, string[] roots, string viewer)
+        {
+            if (items == null || items.Length == 0)
+                return items;
+            Type et = items.GetType().GetElementType();
+            PropertyInfo pathProp = et != null ? et.GetProperty("Path") : null;
+            int firstHidden = -1;
+            for (int i = 0; i < items.Length; i++)
+                if (HiddenFast(items.GetValue(i), pathProp, roots, viewer)) { firstHidden = i; break; }
+            if (firstHidden < 0)
+                return items;                            // nada que ocultar: mismo array, cero asignaciones
+            var kept = new System.Collections.Generic.List<object>(items.Length);
+            for (int i = 0; i < firstHidden; i++)
+                kept.Add(items.GetValue(i));
+            for (int i = firstHidden + 1; i < items.Length; i++)
+            {
+                object it = items.GetValue(i);
+                if (!HiddenFast(it, pathProp, roots, viewer))
+                    kept.Add(it);
+            }
+            Array dst = Array.CreateInstance(et ?? typeof(object), kept.Count);
+            for (int i = 0; i < kept.Count; i++)
+                dst.SetValue(kept[i], i);
+            return dst;
+        }
+
+        /// <summary>¿Hay que ocultar este ítem al viewer? Lee la ruta con la PropertyInfo ya resuelta (sin GetProperty
+        /// por ítem y sin tocar la BD). Ruta nula -> no se oculta.</summary>
+        static bool HiddenFast(object item, PropertyInfo pathProp, string[] roots, string viewer)
+        {
+            try
+            {
+                string path = pathProp != null ? pathProp.GetValue(item) as string : ReadStr(item, "Path");
+                return HiddenFromViewer(path, roots, viewer);
+            }
+            catch (Exception)
+            {
+                return false;
+            }
         }
 
         /// <summary>Busca GetItemById(Int64) en 'manager'; si no lo tiene, en su campo ILibraryManager. Deja en 'target'
@@ -918,18 +957,7 @@ namespace EmbyNoShare
                 string[] roots = ReadRoots();
                 if (roots.Length == 0)
                     return items;
-                object libMgr;
-                MethodInfo getById = FindGetById(manager, out libMgr);
-                var kept = new System.Collections.Generic.List<object>();
-                foreach (object it in arr)
-                    if (!HiddenFromViewer(ItemPath(it, libMgr, getById), roots, viewer))
-                        kept.Add(it);
-                if (kept.Count == arr.Length)
-                    return items;
-                Array dst = Array.CreateInstance(arr.GetType().GetElementType(), kept.Count);
-                for (int i = 0; i < kept.Count; i++)
-                    dst.SetValue(kept[i], i);
-                return dst;
+                return FastFilter(arr, roots, viewer);
             }
             catch (Exception)
             {
